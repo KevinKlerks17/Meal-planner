@@ -1335,43 +1335,53 @@ function extractProductData(d, html) {
 function scrapeNutritionFromHtml(html) {
   const result = { name: '', cal_100g: 0, prot_100g: 0, carbs_100g: 0, fat_100g: 0, portion: 100, ean: '' };
 
-  // Try to extract title
+  // Title
   const titleMatch = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
   if (titleMatch) result.name = titleMatch[1].replace(/<[^>]+>/g, '').trim();
 
-  // Common patterns in Dutch supermarket sites
-  const patterns = {
-    cal_100g: /(?:energie|energy|calorieën|kcal)[^<]*?(\d+[\.,]?\d*)\s*(?:kcal|kJ)/i,
-    prot_100g: /(?:eiwit|protein)[^<]*?(\d+[\.,]?\d*)\s*g/i,
-    carbs_100g: /(?:koolhydra|carbohydrate)[^<]*?(\d+[\.,]?\d*)\s*g/i,
-    fat_100g: /(?:(?:totaal\s*)?vet|fat(?!\s*ty))[^<]*?(\d+[\.,]?\d*)\s*g/i,
-  };
+  // EAN from JSON-LD
+  const gtinMatch = html.match(/"gtin13"\s*:\s*"(\d+)"/);
+  if (gtinMatch) result.ean = gtinMatch[1];
 
-  // Also try table cell patterns: <td>Energie</td><td>123 kcal</td>
-  const tablePatterns = {
-    cal_100g: /<t[dh][^>]*>[^<]*(?:energie|energy|kcal)[^<]*<\/t[dh]>\s*<t[dh][^>]*>[^<]*?(\d+[\.,]?\d*)\s*(?:kcal)/gi,
-    prot_100g: /<t[dh][^>]*>[^<]*(?:eiwit|protein)[^<]*<\/t[dh]>\s*<t[dh][^>]*>[^<]*?(\d+[\.,]?\d*)\s*g/gi,
-    carbs_100g: /<t[dh][^>]*>[^<]*(?:koolhydra|carbohydrate)[^<]*<\/t[dh]>\s*<t[dh][^>]*>[^<]*?(\d+[\.,]?\d*)\s*g/gi,
-    fat_100g: /<t[dh][^>]*>[^<]*(?:(?:totaal\s*)?vet\b|total\s*fat)[^<]*<\/t[dh]>\s*<t[dh][^>]*>[^<]*?(\d+[\.,]?\d*)\s*g/gi,
-  };
-
-  for (const [key, regex] of Object.entries(tablePatterns)) {
-    const m = regex.exec(html);
-    if (m) result[key] = parseFloat(m[1].replace(',', '.')) || 0;
-  }
-
-  // Fallback to simpler patterns if table didn't work
-  if (!result.cal_100g) {
-    for (const [key, regex] of Object.entries(patterns)) {
-      const m = regex.exec(html);
-      if (m) result[key] = parseFloat(m[1].replace(',', '.')) || 0;
+  // ---- Strategy 1: Parse ALL <td> pairs from nutrition tables ----
+  // Extract every <tr> that has <td> cells, collect label + per-100g value
+  const tdPairRegex = /<tr[^>]*>[\s\S]*?<\/tr>/gi;
+  let trMatch;
+  while ((trMatch = tdPairRegex.exec(html)) !== null) {
+    const cellRegex = /<td[^>]*>([\s\S]*?)<\/td>/gi;
+    const cells = [];
+    let cm;
+    while ((cm = cellRegex.exec(trMatch[0])) !== null) {
+      cells.push(cm[1].replace(/<[^>]+>/g, '').replace(/<!--[\s\S]*?-->/g, '').trim());
     }
+    if (cells.length < 2) continue;
+
+    const label = cells[0].toLowerCase();
+    const valStr = cells[1]; // per 100g column
+    const val = parseFloat(valStr.replace(',', '.').replace(/[^\d.]/g, '')) || 0;
+
+    if (!result.cal_100g && /kcal/i.test(valStr)) result.cal_100g = val;
+    else if (!result.prot_100g && /^eiwit|^protein/i.test(label)) result.prot_100g = val;
+    else if (!result.carbs_100g && /^koolhydra/i.test(label)) result.carbs_100g = val;
+    else if (!result.fat_100g && /^vet(?:ten)?$/i.test(label)) result.fat_100g = val;
   }
 
-  // Also look for kcal in a different format: "Energie 523 kJ / 125 kcal"
+  // ---- Strategy 2: Fallback regex patterns ----
   if (!result.cal_100g) {
-    const kcalMatch = html.match(/(\d+[\.,]?\d*)\s*kcal/i);
-    if (kcalMatch) result.cal_100g = parseFloat(kcalMatch[1].replace(',', '.')) || 0;
+    const m = html.match(/(\d+[\.,]?\d*)\s*kCal/i);
+    if (m) result.cal_100g = parseFloat(m[1].replace(',', '.')) || 0;
+  }
+  if (!result.prot_100g) {
+    const m = html.match(/Eiwit[ten]*[\s\S]{0,40}?(\d+[\.,]?\d*)\s*g/i);
+    if (m) result.prot_100g = parseFloat(m[1].replace(',', '.')) || 0;
+  }
+  if (!result.carbs_100g) {
+    const m = html.match(/Koolhydra[ten]*[\s\S]{0,40}?(\d+[\.,]?\d*)\s*g/i);
+    if (m) result.carbs_100g = parseFloat(m[1].replace(',', '.')) || 0;
+  }
+  if (!result.fat_100g) {
+    const m = html.match(/Vet(?:ten)?[\s\S]{0,40}?(\d+[\.,]?\d*)\s*g/i);
+    if (m) result.fat_100g = parseFloat(m[1].replace(',', '.')) || 0;
   }
 
   return (result.name || result.cal_100g) ? result : null;

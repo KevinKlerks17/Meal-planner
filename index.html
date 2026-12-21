@@ -414,6 +414,18 @@
   <!-- ==================== PRODUCTEN ==================== -->
   <div id="products" class="page active">
     <div class="card">
+      <h2>🔗 Product importeren via URL</h2>
+      <p style="color: var(--text-muted); font-size: 13px; margin-bottom: 12px;">
+        Plak een link van een Jumbo/AH productpagina om naam en macro's automatisch in te vullen.
+      </p>
+      <div style="display: flex; gap: 8px;">
+        <input type="text" id="product-import-url" placeholder="https://www.jumbo.com/producten/..." style="flex:1;">
+        <button class="btn btn-primary" onclick="importProduct()" id="product-import-btn">📥 Ophalen</button>
+      </div>
+      <div id="product-import-status" style="margin-top: 8px; font-size: 13px; color: var(--text-muted); display: none;"></div>
+    </div>
+
+    <div class="card">
       <h2>➕ Product toevoegen</h2>
       <div class="form-grid">
         <div class="form-group" style="grid-column: span 2;">
@@ -756,12 +768,21 @@ async function saveProduct() {
   const name = document.getElementById('p-name').value.trim();
   if (!name) return toast('Vul een naam in');
 
+  const cal = parseFloat(document.getElementById('p-cal').value) || 0;
+  const prot = parseFloat(document.getElementById('p-prot').value) || 0;
+  const carbs = parseFloat(document.getElementById('p-carbs').value) || 0;
+  const fat = parseFloat(document.getElementById('p-fat').value) || 0;
+
+  if (!cal && !prot && !carbs && !fat) {
+    if (!confirm('⚠️ Geen macro\'s ingevuld. Toch opslaan?')) return;
+  }
+
   const product = {
     name,
-    cal_100g: parseFloat(document.getElementById('p-cal').value) || 0,
-    prot_100g: parseFloat(document.getElementById('p-prot').value) || 0,
-    carbs_100g: parseFloat(document.getElementById('p-carbs').value) || 0,
-    fat_100g: parseFloat(document.getElementById('p-fat').value) || 0,
+    cal_100g: cal,
+    prot_100g: prot,
+    carbs_100g: carbs,
+    fat_100g: fat,
     default_portion: parseFloat(document.getElementById('p-portion').value) || 100,
     ean: document.getElementById('p-ean').value.trim() || null,
     source: 'user'
@@ -1210,6 +1231,153 @@ async function deleteMenu(id) {
 }
 
 // ============================================
+// PRODUCT URL IMPORT (Producten tab)
+// ============================================
+async function importProduct() {
+  const url = document.getElementById('product-import-url').value.trim();
+  if (!url) return toast('Plak een product-URL');
+
+  const btn = document.getElementById('product-import-btn');
+  const status = document.getElementById('product-import-status');
+  btn.disabled = true;
+  btn.textContent = '⏳ Laden...';
+  status.style.display = 'block';
+  status.textContent = 'Product ophalen...';
+
+  try {
+    const data = await fetchProductFromUrl(url);
+    if (!data) throw new Error('Geen productinfo gevonden op deze pagina');
+
+    // Fill the product form
+    document.getElementById('p-name').value = data.name || '';
+    document.getElementById('p-cal').value = data.cal_100g || '';
+    document.getElementById('p-prot').value = data.prot_100g || '';
+    document.getElementById('p-carbs').value = data.carbs_100g || '';
+    document.getElementById('p-fat').value = data.fat_100g || '';
+    document.getElementById('p-portion').value = data.portion || 100;
+    document.getElementById('p-ean').value = data.ean || '';
+
+    status.textContent = `✅ "${data.name}" ingeladen — controleer en klik Opslaan`;
+    status.style.color = 'var(--green)';
+    toast('✅ Product ingeladen!');
+  } catch (e) {
+    status.textContent = `❌ ${e.message}`;
+    status.style.color = 'var(--red)';
+    console.error('Product import error:', e);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '📥 Ophalen';
+  }
+}
+
+async function fetchProductFromUrl(url) {
+  const rpcUrl = `${SUPABASE_URL}/rest/v1/rpc/fetch_recipe`;
+  const res = await fetch(rpcUrl, {
+    method: 'POST',
+    headers: { 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ recipe_url: url })
+  });
+  const data = await res.json();
+  if (!res.ok || data.error) throw new Error(data.error || 'Kon pagina niet laden');
+  return parseProductHtml(data.html);
+}
+
+function parseProductHtml(html) {
+  // Try JSON-LD Product schema
+  const jsonLdRegex = /<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
+  let match;
+  while ((match = jsonLdRegex.exec(html)) !== null) {
+    try {
+      let d = JSON.parse(match[1]);
+      if (d['@graph']) d = d['@graph'];
+      if (Array.isArray(d)) d = d.find(x => x['@type'] === 'Product');
+      if (d && d['@type'] === 'Product') {
+        return extractProductData(d, html);
+      }
+    } catch { continue; }
+  }
+
+  // Fallback: try to scrape nutrition table from HTML
+  return scrapeNutritionFromHtml(html);
+}
+
+function extractProductData(d, html) {
+  const result = { name: d.name || '', cal_100g: 0, prot_100g: 0, carbs_100g: 0, fat_100g: 0, portion: 100, ean: '' };
+
+  // Try EAN from product data
+  if (d.gtin13) result.ean = d.gtin13;
+  else if (d.gtin) result.ean = d.gtin;
+  else if (d.sku) result.ean = d.sku;
+
+  // Nutrition from JSON-LD (some sites include it)
+  if (d.nutrition) {
+    result.cal_100g = parseNutVal(d.nutrition.calories) || 0;
+    result.prot_100g = parseNutVal(d.nutrition.proteinContent) || 0;
+    result.carbs_100g = parseNutVal(d.nutrition.carbohydrateContent) || 0;
+    result.fat_100g = parseNutVal(d.nutrition.fatContent) || 0;
+  }
+
+  // If no nutrition from JSON-LD, try HTML table
+  if (!result.cal_100g) {
+    const scraped = scrapeNutritionFromHtml(html);
+    if (scraped) {
+      result.cal_100g = scraped.cal_100g || result.cal_100g;
+      result.prot_100g = scraped.prot_100g || result.prot_100g;
+      result.carbs_100g = scraped.carbs_100g || result.carbs_100g;
+      result.fat_100g = scraped.fat_100g || result.fat_100g;
+      if (!result.name && scraped.name) result.name = scraped.name;
+    }
+  }
+
+  return result;
+}
+
+function scrapeNutritionFromHtml(html) {
+  const result = { name: '', cal_100g: 0, prot_100g: 0, carbs_100g: 0, fat_100g: 0, portion: 100, ean: '' };
+
+  // Try to extract title
+  const titleMatch = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
+  if (titleMatch) result.name = titleMatch[1].replace(/<[^>]+>/g, '').trim();
+
+  // Common patterns in Dutch supermarket sites
+  const patterns = {
+    cal_100g: /(?:energie|energy|calorieën|kcal)[^<]*?(\d+[\.,]?\d*)\s*(?:kcal|kJ)/i,
+    prot_100g: /(?:eiwit|protein)[^<]*?(\d+[\.,]?\d*)\s*g/i,
+    carbs_100g: /(?:koolhydra|carbohydrate)[^<]*?(\d+[\.,]?\d*)\s*g/i,
+    fat_100g: /(?:(?:totaal\s*)?vet|fat(?!\s*ty))[^<]*?(\d+[\.,]?\d*)\s*g/i,
+  };
+
+  // Also try table cell patterns: <td>Energie</td><td>123 kcal</td>
+  const tablePatterns = {
+    cal_100g: /<t[dh][^>]*>[^<]*(?:energie|energy|kcal)[^<]*<\/t[dh]>\s*<t[dh][^>]*>[^<]*?(\d+[\.,]?\d*)\s*(?:kcal)/gi,
+    prot_100g: /<t[dh][^>]*>[^<]*(?:eiwit|protein)[^<]*<\/t[dh]>\s*<t[dh][^>]*>[^<]*?(\d+[\.,]?\d*)\s*g/gi,
+    carbs_100g: /<t[dh][^>]*>[^<]*(?:koolhydra|carbohydrate)[^<]*<\/t[dh]>\s*<t[dh][^>]*>[^<]*?(\d+[\.,]?\d*)\s*g/gi,
+    fat_100g: /<t[dh][^>]*>[^<]*(?:(?:totaal\s*)?vet\b|total\s*fat)[^<]*<\/t[dh]>\s*<t[dh][^>]*>[^<]*?(\d+[\.,]?\d*)\s*g/gi,
+  };
+
+  for (const [key, regex] of Object.entries(tablePatterns)) {
+    const m = regex.exec(html);
+    if (m) result[key] = parseFloat(m[1].replace(',', '.')) || 0;
+  }
+
+  // Fallback to simpler patterns if table didn't work
+  if (!result.cal_100g) {
+    for (const [key, regex] of Object.entries(patterns)) {
+      const m = regex.exec(html);
+      if (m) result[key] = parseFloat(m[1].replace(',', '.')) || 0;
+    }
+  }
+
+  // Also look for kcal in a different format: "Energie 523 kJ / 125 kcal"
+  if (!result.cal_100g) {
+    const kcalMatch = html.match(/(\d+[\.,]?\d*)\s*kcal/i);
+    if (kcalMatch) result.cal_100g = parseFloat(kcalMatch[1].replace(',', '.')) || 0;
+  }
+
+  return (result.name || result.cal_100g) ? result : null;
+}
+
+// ============================================
 // RECIPE IMPORT
 // ============================================
 let importedRecipe = null;
@@ -1401,7 +1569,8 @@ function renderImportIngredients() {
     const statusIcon = ing.matched_product_id ? '✅' : '🆕';
     const statusText = ing.matched_product_id
       ? `→ ${esc(ing.matched_product.name)}`
-      : 'Nieuw product';
+      : 'Nieuw product (wordt aangemaakt)';
+    const isEditing = ing._editing;
 
     return `
       <div class="ingredient-row" style="flex-wrap: wrap;">
@@ -1412,27 +1581,88 @@ function renderImportIngredients() {
         </span>
         <div style="display: flex; align-items: center; gap: 4px;">
           <input type="number" value="${num(ing.portion_g)}" onchange="importIngredients[${i}].portion_g=parseFloat(this.value)||100" style="width: 70px; text-align: center;" min="1"> g
+          ${ing.matched_product_id && !isEditing ? `
+            <button class="btn btn-sm btn-secondary" onclick="unmatchIngredient(${i})" title="Wijzig product">✏️</button>
+          ` : ''}
         </div>
-        ${!ing.matched_product_id ? `
-          <div style="width: 100%; margin-top: 6px; display: flex; gap: 6px; flex-wrap: wrap;">
+        ${!ing.matched_product_id || isEditing ? `
+          <div style="width: 100%; margin-top: 6px; display: flex; gap: 6px; flex-wrap: wrap; align-items: end;">
             <div style="position: relative; flex: 1; min-width: 150px;">
               <input type="text" placeholder="Zoek bestaand product..." style="width: 100%; font-size: 12px; padding: 6px 8px;"
                 oninput="searchImportMatch(${i}, this.value, this)" onfocus="searchImportMatch(${i}, this.value, this)">
               <div class="dropdown-results" id="import-dropdown-${i}"></div>
             </div>
+          </div>
+          <div style="width: 100%; margin-top: 4px; display: flex; gap: 6px; flex-wrap: wrap; align-items: end;">
+            <div style="flex: 1; min-width: 180px; display: flex; gap: 4px;">
+              <input type="text" placeholder="Of plak product-URL (AH/Jumbo)..." id="ing-url-${i}"
+                style="flex: 1; font-size: 12px; padding: 6px 8px;">
+              <button class="btn btn-sm btn-secondary" onclick="fetchIngredientFromUrl(${i})" id="ing-url-btn-${i}" style="font-size: 11px;">📥</button>
+            </div>
+          </div>
+          <div style="width: 100%; margin-top: 4px; display: flex; gap: 6px; flex-wrap: wrap;">
             <input type="number" placeholder="kcal/100g" style="width: 75px; font-size: 12px; padding: 6px 8px;"
-              value="${ing.cal_100g || ''}" onchange="importIngredients[${i}].cal_100g=parseFloat(this.value)||0">
+              id="ing-cal-${i}" value="${ing.cal_100g || ''}" onchange="importIngredients[${i}].cal_100g=parseFloat(this.value)||0">
             <input type="number" placeholder="eiwit" style="width: 65px; font-size: 12px; padding: 6px 8px;"
-              value="${ing.prot_100g || ''}" onchange="importIngredients[${i}].prot_100g=parseFloat(this.value)||0">
+              id="ing-prot-${i}" value="${ing.prot_100g || ''}" onchange="importIngredients[${i}].prot_100g=parseFloat(this.value)||0">
             <input type="number" placeholder="koolh" style="width: 65px; font-size: 12px; padding: 6px 8px;"
-              value="${ing.carbs_100g || ''}" onchange="importIngredients[${i}].carbs_100g=parseFloat(this.value)||0">
+              id="ing-carbs-${i}" value="${ing.carbs_100g || ''}" onchange="importIngredients[${i}].carbs_100g=parseFloat(this.value)||0">
             <input type="number" placeholder="vet" style="width: 65px; font-size: 12px; padding: 6px 8px;"
-              value="${ing.fat_100g || ''}" onchange="importIngredients[${i}].fat_100g=parseFloat(this.value)||0">
+              id="ing-fat-${i}" value="${ing.fat_100g || ''}" onchange="importIngredients[${i}].fat_100g=parseFloat(this.value)||0">
+            <span id="ing-status-${i}" style="font-size: 11px; color: var(--text-muted); align-self: center;"></span>
           </div>
         ` : ''}
       </div>
     `;
   }).join('');
+}
+
+function unmatchIngredient(idx) {
+  importIngredients[idx].matched_product_id = null;
+  importIngredients[idx].matched_product = null;
+  importIngredients[idx].is_new = true;
+  importIngredients[idx]._editing = true;
+  renderImportIngredients();
+}
+
+async function fetchIngredientFromUrl(idx) {
+  const urlInput = document.getElementById(`ing-url-${idx}`);
+  const btn = document.getElementById(`ing-url-btn-${idx}`);
+  const status = document.getElementById(`ing-status-${idx}`);
+  const url = urlInput.value.trim();
+  if (!url) return toast('Plak een product-URL');
+
+  btn.disabled = true;
+  btn.textContent = '⏳';
+  status.textContent = 'Ophalen...';
+
+  try {
+    const data = await fetchProductFromUrl(url);
+    if (!data) throw new Error('Geen productinfo gevonden');
+
+    // Update the ingredient with fetched data
+    if (data.name) importIngredients[idx].name = data.name;
+    importIngredients[idx].cal_100g = data.cal_100g || 0;
+    importIngredients[idx].prot_100g = data.prot_100g || 0;
+    importIngredients[idx].carbs_100g = data.carbs_100g || 0;
+    importIngredients[idx].fat_100g = data.fat_100g || 0;
+
+    // Update the input fields directly (faster than re-render)
+    document.getElementById(`ing-cal-${idx}`).value = data.cal_100g || '';
+    document.getElementById(`ing-prot-${idx}`).value = data.prot_100g || '';
+    document.getElementById(`ing-carbs-${idx}`).value = data.carbs_100g || '';
+    document.getElementById(`ing-fat-${idx}`).value = data.fat_100g || '';
+
+    status.textContent = `✅ ${data.name || 'Opgehaald'}`;
+    status.style.color = 'var(--green)';
+    toast(`✅ Macro's opgehaald voor ${data.name || 'product'}`);
+  } catch (e) {
+    status.textContent = `❌ ${e.message}`;
+    status.style.color = 'var(--red)';
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '📥';
+  }
 }
 
 function searchImportMatch(idx, query, inputEl) {
@@ -1471,6 +1701,15 @@ async function saveImportedMeal() {
   const score = parseInt(document.getElementById('import-score').value) || 7;
   const tagsStr = document.getElementById('import-tags').value.trim();
   const tags = tagsStr ? tagsStr.split(',').map(t => t.trim()).filter(Boolean) : [];
+
+  // Check for ingredients without macros
+  const noMacros = importIngredients.filter(ing =>
+    ing.is_new && !ing.matched_product_id && !ing.cal_100g && !ing.prot_100g && !ing.carbs_100g && !ing.fat_100g
+  );
+  if (noMacros.length) {
+    const names = noMacros.map(i => i.name).join(', ');
+    if (!confirm(`⚠️ Deze ingrediënten hebben geen macro's:\n${names}\n\nToch opslaan? (Je kunt ze later bijwerken)`)) return;
+  }
 
   try {
     // First: create new products for unmatched ingredients

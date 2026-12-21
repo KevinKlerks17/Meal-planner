@@ -481,6 +481,18 @@
   <!-- ==================== MAALTIJDEN ==================== -->
   <div id="meals" class="page">
     <div class="card">
+      <h2>🔗 Recept importeren</h2>
+      <p style="color: var(--text-muted); font-size: 13px; margin-bottom: 12px;">
+        Plak een link van AH, Jumbo, Leukerecepten of andere receptsites.
+      </p>
+      <div style="display: flex; gap: 8px;">
+        <input type="text" id="import-url" placeholder="https://www.ah.nl/allerhande/recept/..." style="flex:1;">
+        <button class="btn btn-primary" onclick="importRecipe()" id="import-btn">📥 Importeer</button>
+      </div>
+      <div id="import-status" style="margin-top: 8px; font-size: 13px; color: var(--text-muted); display: none;"></div>
+    </div>
+
+    <div class="card">
       <h2>🍳 Maaltijd toevoegen</h2>
       <div class="form-grid">
         <div class="form-group" style="grid-column: span 2;">
@@ -595,6 +607,42 @@
     <div class="btn-group">
       <button class="btn btn-primary" onclick="updateProduct()">Opslaan</button>
       <button class="btn btn-secondary" onclick="closeModal('edit-product-modal')">Annuleren</button>
+    </div>
+  </div>
+</div>
+
+<!-- IMPORT RECIPE MODAL -->
+<div class="modal-overlay" id="import-modal">
+  <div class="modal" style="max-width: 700px;">
+    <h2>📥 Geïmporteerd recept</h2>
+    <div id="import-recipe-name" style="font-size: 18px; font-weight: 600; margin-bottom: 4px;"></div>
+    <div id="import-recipe-desc" style="font-size: 13px; color: var(--text-muted); margin-bottom: 12px;"></div>
+    <div id="import-nutrition" class="macro-bar" style="margin-bottom: 16px;"></div>
+
+    <div class="form-grid" style="margin-bottom: 16px;">
+      <div class="form-group">
+        <label>Score (1-10)</label>
+        <input type="number" id="import-score" min="1" max="10" value="7">
+      </div>
+      <div class="form-group">
+        <label>Tags</label>
+        <input type="text" id="import-tags" placeholder="pasta, italiaans">
+      </div>
+      <div class="form-group">
+        <label>Porties</label>
+        <input type="number" id="import-servings" min="1" value="4" readonly>
+      </div>
+    </div>
+
+    <h3 style="font-size: 15px; font-weight: 600; margin-bottom: 8px;">Ingrediënten</h3>
+    <p style="font-size: 12px; color: var(--text-muted); margin-bottom: 8px;">
+      Per ingrediënt: koppel aan bestaand product of maak nieuw aan. Pas porties aan.
+    </p>
+    <div id="import-ingredients" class="ingredient-list"></div>
+
+    <div class="btn-group">
+      <button class="btn btn-primary" onclick="saveImportedMeal()">✅ Opslaan als maaltijd</button>
+      <button class="btn btn-secondary" onclick="closeModal('import-modal')">Annuleren</button>
     </div>
   </div>
 </div>
@@ -1160,6 +1208,248 @@ async function deleteMenu(id) {
     console.error(e);
   }
 }
+
+// ============================================
+// RECIPE IMPORT
+// ============================================
+let importedRecipe = null;
+let importIngredients = []; // { raw, name, portion_g, matched_product_id, is_new, cal, prot, carbs, fat }
+
+async function importRecipe() {
+  const url = document.getElementById('import-url').value.trim();
+  if (!url) return toast('Plak een recept-URL');
+
+  const btn = document.getElementById('import-btn');
+  const status = document.getElementById('import-status');
+  btn.disabled = true;
+  btn.textContent = '⏳ Laden...';
+  status.style.display = 'block';
+  status.textContent = 'Recept ophalen...';
+
+  try {
+    const edgeFnUrl = `${SUPABASE_URL}/functions/v1/import-recipe`;
+    const res = await fetch(edgeFnUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${SUPABASE_KEY}`,
+      },
+      body: JSON.stringify({ url })
+    });
+
+    const data = await res.json();
+
+    if (!res.ok || data.error) {
+      throw new Error(data.error || 'Kon recept niet laden');
+    }
+
+    importedRecipe = data;
+    showImportModal(data);
+    status.style.display = 'none';
+  } catch (e) {
+    status.textContent = `❌ ${e.message}`;
+    console.error('Import error:', e);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '📥 Importeer';
+  }
+}
+
+function showImportModal(recipe) {
+  document.getElementById('import-recipe-name').textContent = recipe.name;
+  document.getElementById('import-recipe-desc').textContent = recipe.description || '';
+  document.getElementById('import-servings').value = recipe.servings || 4;
+
+  // Show nutrition if available
+  const nutEl = document.getElementById('import-nutrition');
+  if (recipe.nutrition) {
+    const n = recipe.nutrition;
+    nutEl.innerHTML = `
+      <span class="macro-pill cal">🔥 ${n.calories || '?'} kcal/${n.per || 'portie'}</span>
+      <span class="macro-pill prot">💪 ${n.protein || '?'}g eiwit</span>
+      <span class="macro-pill carbs">🌾 ${n.carbs || '?'}g koolh</span>
+      <span class="macro-pill fat">🫒 ${n.fat || '?'}g vet</span>
+    `;
+  } else {
+    nutEl.innerHTML = '<span style="color: var(--text-muted); font-size: 13px;">Geen voedingsinfo gevonden</span>';
+  }
+
+  // Process ingredients - try to match to existing products
+  importIngredients = (recipe.ingredients || []).map(ing => {
+    const match = findBestProductMatch(ing.name);
+    return {
+      raw: ing.raw,
+      name: ing.name,
+      portion_g: ing.portion_g || 100,
+      matched_product_id: match ? match.id : null,
+      matched_product: match,
+      is_new: !match,
+      // If no match, use recipe-level nutrition divided equally (rough estimate)
+      cal_100g: match ? match.cal_100g : 0,
+      prot_100g: match ? match.prot_100g : 0,
+      carbs_100g: match ? match.carbs_100g : 0,
+      fat_100g: match ? match.fat_100g : 0,
+    };
+  });
+
+  renderImportIngredients();
+  document.getElementById('import-modal').classList.add('show');
+}
+
+function findBestProductMatch(name) {
+  if (!name) return null;
+  const lower = name.toLowerCase();
+  const words = lower.split(/\s+/).filter(w => w.length > 2);
+
+  let bestMatch = null;
+  let bestScore = 0;
+
+  for (const p of products) {
+    const pLower = p.name.toLowerCase();
+    // Exact match
+    if (pLower === lower) return p;
+    // Word overlap score
+    let score = 0;
+    for (const w of words) {
+      if (pLower.includes(w)) score += w.length;
+    }
+    if (score > bestScore && score >= 4) {
+      bestScore = score;
+      bestMatch = p;
+    }
+  }
+  return bestMatch;
+}
+
+function renderImportIngredients() {
+  const container = document.getElementById('import-ingredients');
+  container.innerHTML = importIngredients.map((ing, i) => {
+    const statusIcon = ing.matched_product_id ? '✅' : '🆕';
+    const statusText = ing.matched_product_id
+      ? `→ ${esc(ing.matched_product.name)}`
+      : 'Nieuw product';
+
+    return `
+      <div class="ingredient-row" style="flex-wrap: wrap;">
+        <span style="font-size: 13px; flex: 1; min-width: 150px;">
+          ${statusIcon} <strong>${esc(ing.name)}</strong>
+          <br><small style="color: var(--text-muted);">${esc(ing.raw)}</small>
+          <br><small style="color: ${ing.matched_product_id ? 'var(--green)' : 'var(--orange)'};">${statusText}</small>
+        </span>
+        <div style="display: flex; align-items: center; gap: 4px;">
+          <input type="number" value="${num(ing.portion_g)}" onchange="importIngredients[${i}].portion_g=parseFloat(this.value)||100" style="width: 70px; text-align: center;" min="1"> g
+        </div>
+        ${!ing.matched_product_id ? `
+          <div style="width: 100%; margin-top: 6px; display: flex; gap: 6px; flex-wrap: wrap;">
+            <div style="position: relative; flex: 1; min-width: 150px;">
+              <input type="text" placeholder="Zoek bestaand product..." style="width: 100%; font-size: 12px; padding: 6px 8px;"
+                oninput="searchImportMatch(${i}, this.value, this)" onfocus="searchImportMatch(${i}, this.value, this)">
+              <div class="dropdown-results" id="import-dropdown-${i}"></div>
+            </div>
+            <input type="number" placeholder="kcal/100g" style="width: 75px; font-size: 12px; padding: 6px 8px;"
+              value="${ing.cal_100g || ''}" onchange="importIngredients[${i}].cal_100g=parseFloat(this.value)||0">
+            <input type="number" placeholder="eiwit" style="width: 65px; font-size: 12px; padding: 6px 8px;"
+              value="${ing.prot_100g || ''}" onchange="importIngredients[${i}].prot_100g=parseFloat(this.value)||0">
+            <input type="number" placeholder="koolh" style="width: 65px; font-size: 12px; padding: 6px 8px;"
+              value="${ing.carbs_100g || ''}" onchange="importIngredients[${i}].carbs_100g=parseFloat(this.value)||0">
+            <input type="number" placeholder="vet" style="width: 65px; font-size: 12px; padding: 6px 8px;"
+              value="${ing.fat_100g || ''}" onchange="importIngredients[${i}].fat_100g=parseFloat(this.value)||0">
+          </div>
+        ` : ''}
+      </div>
+    `;
+  }).join('');
+}
+
+function searchImportMatch(idx, query, inputEl) {
+  const dropdown = document.getElementById(`import-dropdown-${idx}`);
+  if (!query.trim()) { dropdown.classList.remove('show'); return; }
+
+  const results = products.filter(p => p.name.toLowerCase().includes(query.toLowerCase())).slice(0, 5);
+  if (!results.length) { dropdown.classList.remove('show'); return; }
+
+  dropdown.innerHTML = results.map(p => `
+    <div class="dropdown-item" onclick="matchImportIngredient(${idx}, '${p.id}')">
+      ${esc(p.name)} <small>· ${num(p.cal_100g)} kcal/100g</small>
+    </div>
+  `).join('');
+  dropdown.classList.add('show');
+}
+
+function matchImportIngredient(idx, productId) {
+  const p = products.find(x => x.id === productId);
+  if (!p) return;
+  importIngredients[idx].matched_product_id = p.id;
+  importIngredients[idx].matched_product = p;
+  importIngredients[idx].is_new = false;
+  importIngredients[idx].cal_100g = p.cal_100g;
+  importIngredients[idx].prot_100g = p.prot_100g;
+  importIngredients[idx].carbs_100g = p.carbs_100g;
+  importIngredients[idx].fat_100g = p.fat_100g;
+  renderImportIngredients();
+}
+
+async function saveImportedMeal() {
+  if (!importedRecipe) return;
+
+  const name = importedRecipe.name;
+  const description = importedRecipe.description || '';
+  const score = parseInt(document.getElementById('import-score').value) || 7;
+  const tagsStr = document.getElementById('import-tags').value.trim();
+  const tags = tagsStr ? tagsStr.split(',').map(t => t.trim()).filter(Boolean) : [];
+
+  try {
+    // First: create new products for unmatched ingredients
+    for (const ing of importIngredients) {
+      if (ing.is_new && !ing.matched_product_id) {
+        const [newProduct] = await supabase('products', 'POST', {
+          name: ing.name,
+          cal_100g: ing.cal_100g || 0,
+          prot_100g: ing.prot_100g || 0,
+          carbs_100g: ing.carbs_100g || 0,
+          fat_100g: ing.fat_100g || 0,
+          default_portion: ing.portion_g || 100,
+          source: 'import'
+        });
+        ing.matched_product_id = newProduct.id;
+      }
+    }
+
+    // Create the meal
+    const [meal] = await supabase('meals', 'POST', { name, description, score, tags });
+
+    // Create meal_ingredients
+    const ingredientRows = importIngredients
+      .filter(ing => ing.matched_product_id)
+      .map(ing => ({
+        meal_id: meal.id,
+        product_id: ing.matched_product_id,
+        portion_g: ing.portion_g
+      }));
+
+    if (ingredientRows.length) {
+      await supabase('meal_ingredients', 'POST', ingredientRows);
+    }
+
+    toast('✅ Recept geïmporteerd als maaltijd!');
+    closeModal('import-modal');
+    document.getElementById('import-url').value = '';
+    importedRecipe = null;
+    importIngredients = [];
+    await loadProducts(); // reload to include new products
+    await loadMeals();
+  } catch (e) {
+    toast('❌ Fout bij opslaan');
+    console.error(e);
+  }
+}
+
+// Close import dropdowns
+document.addEventListener('click', e => {
+  if (!e.target.closest('[id^="import-dropdown-"]') && !e.target.matches('[oninput^="searchImportMatch"]')) {
+    document.querySelectorAll('[id^="import-dropdown-"]').forEach(d => d.classList.remove('show'));
+  }
+});
 
 // ============================================
 // UTILS

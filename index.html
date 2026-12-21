@@ -1227,24 +1227,27 @@ async function importRecipe() {
   status.textContent = 'Recept ophalen...';
 
   try {
-    const edgeFnUrl = `${SUPABASE_URL}/functions/v1/import-recipe`;
-    const res = await fetch(edgeFnUrl, {
+    // Call the database function to fetch the page HTML
+    const rpcUrl = `${SUPABASE_URL}/rest/v1/rpc/fetch_recipe`;
+    const res = await fetch(rpcUrl, {
       method: 'POST',
       headers: {
-        'Content-Type': 'application/json',
+        'apikey': SUPABASE_KEY,
         'Authorization': `Bearer ${SUPABASE_KEY}`,
+        'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ url })
+      body: JSON.stringify({ recipe_url: url })
     });
 
     const data = await res.json();
+    if (!res.ok || data.error) throw new Error(data.error || 'Kon recept niet laden');
 
-    if (!res.ok || data.error) {
-      throw new Error(data.error || 'Kon recept niet laden');
-    }
+    // Parse the HTML client-side
+    const recipe = parseRecipeHtml(data.html, url);
+    if (!recipe) throw new Error('Geen recept gevonden op deze pagina');
 
-    importedRecipe = data;
-    showImportModal(data);
+    importedRecipe = recipe;
+    showImportModal(recipe);
     status.style.display = 'none';
   } catch (e) {
     status.textContent = `❌ ${e.message}`;
@@ -1253,6 +1256,77 @@ async function importRecipe() {
     btn.disabled = false;
     btn.textContent = '📥 Importeer';
   }
+}
+
+// ---- Client-side recipe HTML parser ----
+function parseRecipeHtml(html, url) {
+  const jsonLdRegex = /<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
+  let match;
+  while ((match = jsonLdRegex.exec(html)) !== null) {
+    try {
+      let data = JSON.parse(match[1]);
+      if (data['@graph']) data = data['@graph'];
+      if (Array.isArray(data)) {
+        data = data.find(item => item['@type'] === 'Recipe' ||
+          (Array.isArray(item['@type']) && item['@type'].includes('Recipe')));
+      }
+      if (data && (data['@type'] === 'Recipe' ||
+          (Array.isArray(data['@type']) && data['@type'].includes('Recipe')))) {
+        return buildRecipeFromJsonLd(data, url);
+      }
+    } catch { continue; }
+  }
+  return null;
+}
+
+function buildRecipeFromJsonLd(data, url) {
+  const recipe = { name: data.name || 'Onbekend recept', description: data.description || '',
+    url, servings: 4, ingredients: [], nutrition: null };
+  if (data.recipeYield) {
+    const yv = Array.isArray(data.recipeYield) ? data.recipeYield[0] : data.recipeYield;
+    const n = parseInt(String(yv)); if (!isNaN(n)) recipe.servings = n;
+  }
+  if (data.recipeIngredient) recipe.ingredients = data.recipeIngredient.map(parseIngString);
+  if (data.nutrition) {
+    recipe.nutrition = { calories: parseNutVal(data.nutrition.calories),
+      protein: parseNutVal(data.nutrition.proteinContent),
+      carbs: parseNutVal(data.nutrition.carbohydrateContent),
+      fat: parseNutVal(data.nutrition.fatContent), per: 'portie' };
+  }
+  return recipe;
+}
+
+function parseIngString(raw) {
+  const cleaned = raw.trim();
+  const m = cleaned.match(
+    /^([\d.,½¼¾⅓⅔⅛]+(?:\s*[-–]\s*[\d.,½¼¾⅓⅔⅛]+)?)\s*(g|kg|ml|l|el|tl|eetlepel|theelepel|dl|cl|stuks?|plakjes?|sneetjes?|tenen?|takjes?|blaadjes?|schijfjes?|blokjes?)?\s+(.+)$/i);
+  if (m) {
+    let amount = parseFrac(m[1]); const unit = m[2] || 'stuk'; const name = m[3].trim();
+    let portion_g = amount; const u = unit.toLowerCase();
+    if (u === 'g') portion_g = amount; else if (u === 'kg') portion_g = amount * 1000;
+    else if (u === 'el' || u === 'eetlepel') portion_g = amount * 15;
+    else if (u === 'tl' || u === 'theelepel') portion_g = amount * 5;
+    else if (u === 'ml') portion_g = amount; else if (u === 'dl') portion_g = amount * 100;
+    else if (u === 'cl') portion_g = amount * 10; else if (u === 'l') portion_g = amount * 1000;
+    return { raw: cleaned, name, amount, unit, portion_g: Math.round(portion_g) };
+  }
+  return { raw: cleaned, name: cleaned, amount: 1, unit: 'stuk', portion_g: 100 };
+}
+
+function parseFrac(str) {
+  str = str.replace(',', '.').trim();
+  if (str.includes('-') || str.includes('–')) str = str.split(/[-–]/)[0].trim();
+  const frac = {'½':.5,'¼':.25,'¾':.75,'⅓':.333,'⅔':.667,'⅛':.125};
+  for (const [c, v] of Object.entries(frac)) {
+    if (str.includes(c)) { const r = str.replace(c, '').trim(); return (r ? parseFloat(r) : 0) + v; }
+  }
+  return parseFloat(str) || 1;
+}
+
+function parseNutVal(val) {
+  if (val == null) return null;
+  const n = parseFloat(String(val).replace(/[^\d.,]/g, '').replace(',', '.'));
+  return isNaN(n) ? null : n;
 }
 
 function showImportModal(recipe) {

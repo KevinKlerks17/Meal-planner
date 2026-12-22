@@ -608,7 +608,12 @@
   <div id="planner" class="page">
     <div class="card">
       <h2>📅 Weekmenu genereren</h2>
-      <p style="color: var(--text-muted); font-size: 14px; margin-bottom: 16px;">
+      <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 16px;">
+        <button class="btn btn-sm btn-secondary" onclick="shiftPlanWeek(-1)">◀</button>
+        <span id="plan-week-label" style="font-size: 15px; font-weight: 600; min-width: 220px; text-align: center;"></span>
+        <button class="btn btn-sm btn-secondary" onclick="shiftPlanWeek(1)">▶</button>
+      </div>
+      <p style="color: var(--text-muted); font-size: 13px; margin-bottom: 12px;">
         Selecteer de dagen waarvoor je een maaltijd wilt en klik op genereren.
       </p>
       <div class="week-grid" id="day-selector"></div>
@@ -814,6 +819,35 @@ let weekMealGroups = {}; // { 0: 'avondeten', 1: 'lunch', ... }
 const DAYS = ['Maandag', 'Dinsdag', 'Woensdag', 'Donderdag', 'Vrijdag', 'Zaterdag', 'Zondag'];
 const MEAL_GROUPS = ['ontbijt', 'lunch', 'avondeten', 'tussendoor'];
 let selectedDays = [0, 1, 2, 3, 4, 5, 6]; // all days selected by default
+let planWeekStart = getNextMonday(); // default: volgende week
+
+function getNextMonday() {
+  const now = new Date();
+  const day = now.getDay(); // 0=zo, 1=ma, ...
+  const daysUntilNext = day === 0 ? 1 : (8 - day); // dagen tot volgende maandag
+  const next = new Date(now);
+  next.setDate(now.getDate() + daysUntilNext);
+  next.setHours(0, 0, 0, 0);
+  return next;
+}
+
+function shiftPlanWeek(dir) {
+  planWeekStart.setDate(planWeekStart.getDate() + (dir * 7));
+  renderPlanWeekLabel();
+}
+
+function renderPlanWeekLabel() {
+  const mon = new Date(planWeekStart);
+  const sun = new Date(mon);
+  sun.setDate(mon.getDate() + 6);
+  // ISO week number
+  const temp = new Date(mon);
+  temp.setDate(temp.getDate() + 3 - ((temp.getDay() + 6) % 7));
+  const week1 = new Date(temp.getFullYear(), 0, 4);
+  const weekNum = 1 + Math.round(((temp - week1) / 86400000 - 3 + ((week1.getDay() + 6) % 7)) / 7);
+  const fmt = d => `${d.getDate()} ${d.toLocaleDateString('nl-NL', { month: 'short' })}`;
+  document.getElementById('plan-week-label').textContent = `Week ${weekNum}  (${fmt(mon)} – ${fmt(sun)})`;
+}
 
 // ============================================
 // NAVIGATION
@@ -1008,9 +1042,9 @@ function mealMacros(meal) {
   const servings = meal.servings || 4;
   return {
     cal: Math.round(cal / servings),
-    prot: Math.round(prot / servings),
-    carbs: Math.round(carbs / servings),
-    fat: Math.round(fat / servings),
+    prot: Math.round(prot / servings * 10) / 10,
+    carbs: Math.round(carbs / servings * 10) / 10,
+    fat: Math.round(fat / servings * 10) / 10,
     servings
   };
 }
@@ -1376,12 +1410,8 @@ async function saveWeekMenu() {
   if (!entries.length) return toast('Genereer eerst een menu');
 
   try {
-    // Find the Monday of this week
-    const now = new Date();
-    const dayOfWeek = now.getDay();
-    const monday = new Date(now);
-    monday.setDate(now.getDate() - ((dayOfWeek + 6) % 7));
-    const weekStart = monday.toISOString().split('T')[0];
+    const weekStart = planWeekStart.toISOString().split('T')[0];
+    const mondayDate = new Date(planWeekStart);
 
     // Save weekly_menu + weekly_menu_items
     const [menu] = await supabase('weekly_menus', 'POST', { week_start: weekStart });
@@ -1395,58 +1425,47 @@ async function saveWeekMenu() {
     await supabase('weekly_menu_items', 'POST', items);
 
     // --- Write to meal_items for Locked In ---
-    // Calculate date_keys for each day
-    const mondayDate = new Date(weekStart + 'T00:00:00');
-
-    // First: delete existing mealplanner items for this week
+    // Calculate all 7 date_keys for this week
     const weekDates = [];
     for (let d = 0; d < 7; d++) {
       const date = new Date(mondayDate);
       date.setDate(mondayDate.getDate() + d);
       weekDates.push(date.toISOString().split('T')[0]);
     }
-    // Delete old mealplanner items for these dates
-    await supabase('meal_items', 'DELETE', null,
-      `?source=eq.mealplanner&date_key=in.(${weekDates.join(',')})`);
 
-    // Now create new meal_items per ingredient per day
+    // Delete old mealplanner items for this week range
+    await supabase('meal_items', 'DELETE', null,
+      `?source=eq.mealplanner&date_key=gte.${weekDates[0]}&date_key=lte.${weekDates[6]}`);
+
+    // Create 1 meal_item per DAY (not per ingredient)
+    // macro's = sum of all ingredients ÷ servings
     const mealItemRows = [];
     for (const [day, meal] of entries) {
       const dayIdx = parseInt(day);
-      const date = new Date(mondayDate);
-      date.setDate(mondayDate.getDate() + dayIdx);
-      const dateKey = date.toISOString().split('T')[0];
+      const dateKey = weekDates[dayIdx];
       const mealGroup = weekMealGroups[dayIdx] || 'avondeten';
       const servings = meal.servings || 4;
+      const macros = mealMacros(meal); // already divides by servings
 
-      // Get ingredients for this meal
-      const mealIngs = (meal.ingredients || []);
-      for (const ing of mealIngs) {
-        const p = ing.products || products.find(x => x.id === ing.product_id);
-        if (!p) continue;
-        const portionPp = Math.round((ing.portion_g || 100) / servings);
-        const factor = portionPp / 100;
-
-        mealItemRows.push({
-          date_key: dateKey,
-          meal_group: mealGroup,
-          product_id: ing.product_id,
-          product_name: p.name,
-          portion_g: portionPp,
-          cal: Math.round((p.cal_100g || 0) * factor),
-          prot: Math.round((p.prot_100g || 0) * factor * 10) / 10,
-          carbs: Math.round((p.carbs_100g || 0) * factor * 10) / 10,
-          fat: Math.round((p.fat_100g || 0) * factor * 10) / 10,
-          source: 'mealplanner'
-        });
-      }
+      mealItemRows.push({
+        date_key: dateKey,
+        meal_group: mealGroup,
+        meal_id: meal.id,
+        product_name: meal.name,
+        portion_g: 0,
+        cal: Math.round(macros.cal),
+        prot: Math.round(macros.prot * 10) / 10,
+        carbs: Math.round(macros.carbs * 10) / 10,
+        fat: Math.round(macros.fat * 10) / 10,
+        source: 'mealplanner'
+      });
     }
 
     if (mealItemRows.length) {
       await supabase('meal_items', 'POST', mealItemRows);
     }
 
-    toast('💾 Menu opgeslagen + meal_items aangemaakt!');
+    toast('💾 Menu opgeslagen!');
     loadHistory();
   } catch (e) {
     toast('❌ Fout bij opslaan');
@@ -1495,15 +1514,13 @@ async function deleteMenu(id) {
     const [menu] = await supabase('weekly_menus', 'GET', null, `?id=eq.${id}`);
     if (menu) {
       const mondayDate = new Date(menu.week_start + 'T00:00:00');
-      const weekDates = [];
-      for (let d = 0; d < 7; d++) {
-        const date = new Date(mondayDate);
-        date.setDate(mondayDate.getDate() + d);
-        weekDates.push(date.toISOString().split('T')[0]);
-      }
+      const sundayDate = new Date(mondayDate);
+      sundayDate.setDate(mondayDate.getDate() + 6);
+      const monStr = mondayDate.toISOString().split('T')[0];
+      const sunStr = sundayDate.toISOString().split('T')[0];
       // Delete mealplanner items for this week (not manual ones)
       await supabase('meal_items', 'DELETE', null,
-        `?source=eq.mealplanner&date_key=in.(${weekDates.join(',')})`);
+        `?source=eq.mealplanner&date_key=gte.${monStr}&date_key=lte.${sunStr}`);
     }
 
     await supabase('weekly_menus', 'DELETE', null, `?id=eq.${id}`);
@@ -2431,6 +2448,7 @@ function importFromJson() {
 async function init() {
   await loadProducts();
   await loadMeals();
+  renderPlanWeekLabel();
   renderDaySelector();
   renderWeekResult();
   loadHistory();

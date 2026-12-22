@@ -652,6 +652,49 @@
   </div>
 </div>
 
+<!-- EDIT MEAL MODAL -->
+<div class="modal-overlay" id="edit-meal-modal">
+  <div class="modal" style="max-width: 700px;">
+    <h2>✏️ Maaltijd bewerken</h2>
+    <input type="hidden" id="em-id">
+    <div class="form-grid" style="margin-bottom: 16px;">
+      <div class="form-group" style="grid-column: span 2;">
+        <label>Naam</label>
+        <input type="text" id="em-name">
+      </div>
+      <div class="form-group full">
+        <label>Beschrijving</label>
+        <textarea id="em-desc"></textarea>
+      </div>
+      <div class="form-group">
+        <label>Score (1-10)</label>
+        <input type="number" id="em-score" min="1" max="10">
+      </div>
+      <div class="form-group">
+        <label>Tags</label>
+        <input type="text" id="em-tags">
+      </div>
+    </div>
+
+    <h3 style="font-size: 15px; font-weight: 600; margin-bottom: 8px;">Ingrediënten</h3>
+    <div style="position: relative; margin-bottom: 12px;">
+      <div class="search-box" style="margin-bottom: 0;">
+        <input type="text" id="edit-ingredient-search" placeholder="Zoek product om toe te voegen..." oninput="searchEditIngredients(this.value)">
+      </div>
+      <div class="dropdown-results" id="edit-ingredient-dropdown"></div>
+    </div>
+    <div class="ingredient-list" id="edit-ingredient-list"></div>
+    <div style="margin-top: 12px;">
+      <div class="macro-bar" id="edit-meal-macro-bar"></div>
+    </div>
+
+    <div class="btn-group">
+      <button class="btn btn-primary" onclick="updateMeal()">💾 Opslaan</button>
+      <button class="btn btn-secondary" onclick="closeModal('edit-meal-modal')">Annuleren</button>
+    </div>
+  </div>
+</div>
+
 <!-- IMPORT RECIPE MODAL -->
 <div class="modal-overlay" id="import-modal">
   <div class="modal" style="max-width: 700px;">
@@ -935,6 +978,7 @@ function renderMeals(filter = '') {
             ${m.tags && m.tags.length ? `<div style="margin-top: 6px;">${m.tags.map(t => `<span style="background: var(--surface2); padding: 2px 8px; border-radius: 12px; font-size: 12px; margin-right: 4px;">${esc(t)}</span>`).join('')}</div>` : ''}
           </div>
           <div style="display: flex; gap: 6px;">
+            <button class="btn btn-sm btn-secondary" onclick="editMeal('${m.id}')">✏️</button>
             <button class="btn btn-sm btn-danger" onclick="deleteMeal('${m.id}')">🗑️</button>
           </div>
         </div>
@@ -1062,6 +1106,118 @@ async function saveMeal() {
     loadMeals();
   } catch (e) {
     toast('❌ Fout bij opslaan');
+    console.error(e);
+  }
+}
+
+let editMealIngredients = []; // ingredients for the meal being edited
+
+function editMeal(id) {
+  const m = meals.find(x => x.id === id);
+  if (!m) return;
+
+  document.getElementById('em-id').value = m.id;
+  document.getElementById('em-name').value = m.name;
+  document.getElementById('em-desc').value = m.description || '';
+  document.getElementById('em-score').value = m.score || 5;
+  document.getElementById('em-tags').value = (m.tags || []).join(', ');
+
+  // Load current ingredients
+  editMealIngredients = (m.ingredients || []).map(ing => ({
+    id: ing.id, // meal_ingredient id
+    product_id: ing.product_id,
+    product: ing.products || products.find(p => p.id === ing.product_id) || { name: '?', cal_100g: 0, prot_100g: 0, carbs_100g: 0, fat_100g: 0 },
+    portion_g: ing.portion_g || 100,
+    is_new: false
+  }));
+
+  renderEditIngredients();
+  document.getElementById('edit-meal-modal').classList.add('show');
+}
+
+function renderEditIngredients() {
+  const container = document.getElementById('edit-ingredient-list');
+  container.innerHTML = editMealIngredients.map((ing, i) => `
+    <div class="ingredient-row">
+      <span class="name">${esc(ing.product.name)}</span>
+      <input type="number" value="${num(ing.portion_g)}" onchange="editMealIngredients[${i}].portion_g=parseFloat(this.value)||100; updateEditMealMacroBar()" min="1" style="width: 70px; text-align: center;"> g
+      <button class="remove" onclick="editMealIngredients.splice(${i},1); renderEditIngredients()">×</button>
+    </div>
+  `).join('');
+  updateEditMealMacroBar();
+}
+
+function updateEditMealMacroBar() {
+  let cal = 0, prot = 0, carbs = 0, fat = 0;
+  editMealIngredients.forEach(ing => {
+    const factor = (ing.portion_g || 100) / 100;
+    cal += (ing.product.cal_100g || 0) * factor;
+    prot += (ing.product.prot_100g || 0) * factor;
+    carbs += (ing.product.carbs_100g || 0) * factor;
+    fat += (ing.product.fat_100g || 0) * factor;
+  });
+  document.getElementById('edit-meal-macro-bar').innerHTML = `
+    <span class="macro-pill cal">🔥 ${Math.round(cal)} kcal</span>
+    <span class="macro-pill prot">💪 ${Math.round(prot)}g eiwit</span>
+    <span class="macro-pill carbs">🌾 ${Math.round(carbs)}g koolh</span>
+    <span class="macro-pill fat">🫒 ${Math.round(fat)}g vet</span>
+  `;
+}
+
+function searchEditIngredients(query) {
+  const dropdown = document.getElementById('edit-ingredient-dropdown');
+  if (!query.trim()) { dropdown.classList.remove('show'); return; }
+  const results = products.filter(p => p.name.toLowerCase().includes(query.toLowerCase())).slice(0, 8);
+  if (!results.length) { dropdown.classList.remove('show'); return; }
+  dropdown.innerHTML = results.map(p => `
+    <div class="dropdown-item" onclick="addEditIngredient('${p.id}')">
+      ${esc(p.name)} <small>· ${num(p.cal_100g)} kcal/100g</small>
+    </div>
+  `).join('');
+  dropdown.classList.add('show');
+}
+
+function addEditIngredient(productId) {
+  const p = products.find(x => x.id === productId);
+  if (!p) return;
+  if (editMealIngredients.find(i => i.product_id === productId)) return toast('Product zit er al in');
+  editMealIngredients.push({ id: null, product_id: productId, product: p, portion_g: p.default_portion || 100, is_new: true });
+  document.getElementById('edit-ingredient-search').value = '';
+  document.getElementById('edit-ingredient-dropdown').classList.remove('show');
+  renderEditIngredients();
+}
+
+async function updateMeal() {
+  const id = document.getElementById('em-id').value;
+  const name = document.getElementById('em-name').value.trim();
+  if (!name) return toast('Vul een naam in');
+
+  const score = parseInt(document.getElementById('em-score').value) || 5;
+  const tagsStr = document.getElementById('em-tags').value.trim();
+  const tags = tagsStr ? tagsStr.split(',').map(t => t.trim()).filter(Boolean) : [];
+  const description = document.getElementById('em-desc').value.trim() || null;
+
+  try {
+    // Update meal details
+    await supabase('meals', 'PATCH', { name, description, score, tags }, `?id=eq.${id}`);
+
+    // Delete all existing ingredients and re-insert
+    await supabase('meal_ingredients', 'DELETE', null, `?meal_id=eq.${id}`);
+
+    if (editMealIngredients.length) {
+      const rows = editMealIngredients.map(ing => ({
+        meal_id: id,
+        product_id: ing.product_id,
+        portion_g: ing.portion_g
+      }));
+      await supabase('meal_ingredients', 'POST', rows);
+    }
+
+    toast('✅ Maaltijd bijgewerkt');
+    closeModal('edit-meal-modal');
+    loadMeals();
+  } catch (e) {
+    toast('❌ Fout bij bijwerken');
     console.error(e);
   }
 }
@@ -1579,8 +1735,24 @@ function parseFrac(str) {
 
 function parseNutVal(val) {
   if (val == null) return null;
-  const n = parseFloat(String(val).replace(/[^\d.,]/g, '').replace(',', '.'));
-  return isNaN(n) ? null : n;
+  const str = String(val);
+
+  // Handle "1341 kJ / 516 kcal" or "780 kcal energie" patterns
+  // Always prefer the kcal value over kJ
+  const kcalMatch = str.match(/([\d.,]+)\s*kcal/i);
+  if (kcalMatch) return parseFloat(kcalMatch[1].replace(',', '.')) || null;
+
+  // If no kcal found, check for kJ and convert (1 kJ ≈ 0.239 kcal)
+  const kjMatch = str.match(/([\d.,]+)\s*kJ/i);
+  if (kjMatch) return Math.round((parseFloat(kjMatch[1].replace(',', '.')) || 0) * 0.239);
+
+  // For non-energy values: "40 g vet" → extract number before "g"
+  const gMatch = str.match(/([\d.,]+)\s*g/i);
+  if (gMatch) return parseFloat(gMatch[1].replace(',', '.')) || null;
+
+  // Last resort: first number
+  const numMatch = str.match(/([\d.,]+)/);
+  return numMatch ? parseFloat(numMatch[1].replace(',', '.')) || null : null;
 }
 
 function showImportModal(recipe) {
@@ -1868,6 +2040,10 @@ function num(n) {
 document.addEventListener('click', e => {
   if (!e.target.closest('#ingredient-search') && !e.target.closest('#ingredient-dropdown')) {
     document.getElementById('ingredient-dropdown').classList.remove('show');
+  }
+  if (!e.target.closest('#edit-ingredient-search') && !e.target.closest('#edit-ingredient-dropdown')) {
+    const dd = document.getElementById('edit-ingredient-dropdown');
+    if (dd) dd.classList.remove('show');
   }
 });
 

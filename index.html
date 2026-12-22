@@ -495,13 +495,42 @@
     <div class="card">
       <h2>🔗 Recept importeren</h2>
       <p style="color: var(--text-muted); font-size: 13px; margin-bottom: 12px;">
-        Plak een link van AH, Jumbo, Leukerecepten of andere receptsites.
+        Plak een link (Jumbo) of gebruik de bookmarklet (AH, Picnic, etc.).
       </p>
       <div style="display: flex; gap: 8px;">
-        <input type="text" id="import-url" placeholder="https://www.ah.nl/allerhande/recept/..." style="flex:1;">
+        <input type="text" id="import-url" placeholder="https://www.jumbo.com/recepten/... of https://www.ah.nl/..." style="flex:1;">
         <button class="btn btn-primary" onclick="importRecipe()" id="import-btn">📥 Importeer</button>
       </div>
       <div id="import-status" style="margin-top: 8px; font-size: 13px; color: var(--text-muted); display: none;"></div>
+
+      <details style="margin-top: 12px;">
+        <summary style="cursor: pointer; font-size: 13px; color: var(--accent);">📌 AH/Picnic werkt niet? Gebruik de bookmarklet</summary>
+        <div style="margin-top: 8px; padding: 12px; background: var(--surface2); border-radius: 8px; font-size: 13px;">
+          <p style="margin-bottom: 8px;">Sleep deze knop naar je bladwijzerbalk:</p>
+          <p style="margin-bottom: 12px;">
+            <a href="javascript:void(function(){try{var s=document.querySelectorAll('script[type=%22application/ld+json%22]');var r=null;for(var i=0;i<s.length;i++){try{var d=JSON.parse(s[i].textContent);if(d['@type']==='Recipe'||d['@graph']){if(d['@graph']){d=d['@graph'].find(function(x){return x['@type']==='Recipe'});}if(d&&d['@type']==='Recipe'){r=d;break;}}}catch(e){}}if(!r){alert('Geen recept gevonden op deze pagina');}else{var data=encodeURIComponent(JSON.stringify(r));window.open('https://kevinklerks17.github.io/Meal-planner/#import='+data,'_blank');}}catch(e){alert('Fout: '+e.message);}}())"
+               style="display: inline-block; padding: 8px 16px; background: var(--accent); color: white; border-radius: 8px; text-decoration: none; font-weight: 600; cursor: grab;">
+              📥 Importeer Recept
+            </a>
+          </p>
+          <p style="color: var(--text-muted);">
+            <strong>Hoe het werkt:</strong><br>
+            1. Sleep "📥 Importeer Recept" naar je bladwijzerbalk<br>
+            2. Ga naar een receptpagina (AH, Picnic, etc.)<br>
+            3. Klik op de bookmarklet → recept opent in Meal Planner
+          </p>
+        </div>
+      </details>
+
+      <div style="margin-top: 12px;">
+        <details>
+          <summary style="cursor: pointer; font-size: 13px; color: var(--text-muted);">Of plak receptdata handmatig (JSON-LD)</summary>
+          <div style="margin-top: 8px;">
+            <textarea id="manual-json" rows="4" placeholder='Plak hier de JSON-LD data van een recept...' style="width: 100%; font-size: 12px;"></textarea>
+            <button class="btn btn-sm btn-secondary" onclick="importFromJson()" style="margin-top: 6px;">Importeer JSON</button>
+          </div>
+        </details>
+      </div>
     </div>
 
     <div class="card">
@@ -1850,6 +1879,60 @@ document.querySelectorAll('.modal-overlay').forEach(overlay => {
 });
 
 // ============================================
+// BOOKMARKLET / MANUAL JSON IMPORT
+// ============================================
+function checkHashImport() {
+  const hash = window.location.hash;
+  if (hash.startsWith('#import=')) {
+    try {
+      const jsonStr = decodeURIComponent(hash.substring(8));
+      const data = JSON.parse(jsonStr);
+      // Switch to meals tab
+      document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+      document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
+      document.querySelector('[data-page="meals"]').classList.add('active');
+      document.getElementById('meals').classList.add('active');
+      // Process the recipe
+      const recipe = buildRecipeFromJsonLd(data, data.url || window.location.href);
+      if (recipe) {
+        importedRecipe = recipe;
+        showImportModal(recipe);
+        toast('📥 Recept ontvangen via bookmarklet!');
+      }
+      // Clean the hash
+      history.replaceState(null, '', window.location.pathname);
+    } catch (e) {
+      console.error('Hash import error:', e);
+    }
+  }
+}
+
+function importFromJson() {
+  const textarea = document.getElementById('manual-json');
+  const jsonStr = textarea.value.trim();
+  if (!jsonStr) return toast('Plak JSON-LD data');
+
+  try {
+    const data = JSON.parse(jsonStr);
+    let recipeData = data;
+    if (data['@graph']) {
+      recipeData = data['@graph'].find(x => x['@type'] === 'Recipe');
+    }
+    if (!recipeData || recipeData['@type'] !== 'Recipe') {
+      return toast('❌ Geen Recipe gevonden in de JSON');
+    }
+    const recipe = buildRecipeFromJsonLd(recipeData, recipeData.url || '');
+    if (recipe) {
+      importedRecipe = recipe;
+      showImportModal(recipe);
+      textarea.value = '';
+    }
+  } catch (e) {
+    toast('❌ Ongeldige JSON: ' + e.message);
+  }
+}
+
+// ============================================
 // INIT
 // ============================================
 async function init() {
@@ -1858,6 +1941,8 @@ async function init() {
   renderDaySelector();
   renderWeekResult();
   loadHistory();
+  // Check if we got recipe data via bookmarklet
+  checkHashImport();
 }
 
 init();

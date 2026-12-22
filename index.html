@@ -1271,15 +1271,40 @@ async function importProduct() {
 }
 
 async function fetchProductFromUrl(url) {
-  const rpcUrl = `${SUPABASE_URL}/rest/v1/rpc/fetch_recipe`;
-  const res = await fetch(rpcUrl, {
-    method: 'POST',
-    headers: { 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ recipe_url: url })
-  });
-  const data = await res.json();
-  if (!res.ok || data.error) throw new Error(data.error || 'Kon pagina niet laden');
-  return parseProductHtml(data.html);
+  const cleanUrl = url.split('?')[0];
+
+  // Try server-side fetch first
+  try {
+    const rpcUrl = `${SUPABASE_URL}/rest/v1/rpc/fetch_recipe`;
+    const res = await fetch(rpcUrl, {
+      method: 'POST',
+      headers: { 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ recipe_url: cleanUrl })
+    });
+    const data = await res.json();
+    if (res.ok && !data.error && data.html) {
+      const result = parseProductHtml(data.html);
+      if (result && result.cal_100g) return result;
+    }
+  } catch {}
+
+  // Fallback: CORS proxies
+  const proxies = [
+    `https://api.allorigins.win/raw?url=${encodeURIComponent(cleanUrl)}`,
+    `https://corsproxy.io/?${encodeURIComponent(cleanUrl)}`
+  ];
+  for (const proxyUrl of proxies) {
+    try {
+      const res = await fetch(proxyUrl);
+      if (res.ok) {
+        const html = await res.text();
+        const result = parseProductHtml(html);
+        if (result && result.cal_100g) return result;
+      }
+    } catch { continue; }
+  }
+
+  throw new Error('Kon productinfo niet laden. Probeer een andere link of vul handmatig in.');
 }
 
 function parseProductHtml(html) {
@@ -1405,24 +1430,46 @@ async function importRecipe() {
   status.textContent = 'Recept ophalen...';
 
   try {
-    // Call the database function to fetch the page HTML
-    const rpcUrl = `${SUPABASE_URL}/rest/v1/rpc/fetch_recipe`;
-    const res = await fetch(rpcUrl, {
-      method: 'POST',
-      headers: {
-        'apikey': SUPABASE_KEY,
-        'Authorization': `Bearer ${SUPABASE_KEY}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ recipe_url: url })
-    });
+    // Clean URL (remove tracking params)
+    const cleanUrl = url.split('?')[0];
 
-    const data = await res.json();
-    if (!res.ok || data.error) throw new Error(data.error || 'Kon recept niet laden');
+    // Try server-side fetch first
+    let recipe = null;
+    try {
+      const rpcUrl = `${SUPABASE_URL}/rest/v1/rpc/fetch_recipe`;
+      const res = await fetch(rpcUrl, {
+        method: 'POST',
+        headers: { 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ recipe_url: cleanUrl })
+      });
+      const data = await res.json();
+      if (res.ok && !data.error && data.html) {
+        recipe = parseRecipeHtml(data.html, cleanUrl);
+      }
+    } catch (e) {
+      console.warn('Server fetch failed, trying CORS proxy...', e);
+    }
 
-    // Parse the HTML client-side
-    const recipe = parseRecipeHtml(data.html, url);
-    if (!recipe) throw new Error('Geen recept gevonden op deze pagina');
+    // If server fetch failed (403 etc), try public CORS proxies
+    if (!recipe) {
+      status.textContent = 'Server geblokkeerd, alternatieve route proberen...';
+      const proxies = [
+        `https://api.allorigins.win/raw?url=${encodeURIComponent(cleanUrl)}`,
+        `https://corsproxy.io/?${encodeURIComponent(cleanUrl)}`
+      ];
+      for (const proxyUrl of proxies) {
+        try {
+          const res = await fetch(proxyUrl);
+          if (res.ok) {
+            const html = await res.text();
+            recipe = parseRecipeHtml(html, cleanUrl);
+            if (recipe) break;
+          }
+        } catch { continue; }
+      }
+    }
+
+    if (!recipe) throw new Error('Kon recept niet laden. Probeer een Jumbo-link of voeg het handmatig toe.');
 
     importedRecipe = recipe;
     showImportModal(recipe);

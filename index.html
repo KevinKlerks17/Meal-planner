@@ -810,7 +810,9 @@ let products = [];
 let meals = [];
 let currentIngredients = []; // ingredients being added to a new meal
 let weekMenu = {}; // { 0: meal, 1: meal, ... }
+let weekMealGroups = {}; // { 0: 'avondeten', 1: 'lunch', ... }
 const DAYS = ['Maandag', 'Dinsdag', 'Woensdag', 'Donderdag', 'Vrijdag', 'Zaterdag', 'Zondag'];
+const MEAL_GROUPS = ['ontbijt', 'lunch', 'avondeten', 'tussendoor'];
 let selectedDays = [0, 1, 2, 3, 4, 5, 6]; // all days selected by default
 
 // ============================================
@@ -1294,6 +1296,8 @@ async function generateWeekMenu() {
 
   // Weighted random selection based on score, avoiding recent meals
   weekMenu = {};
+  weekMealGroups = {};
+  selectedDays.forEach(d => { weekMealGroups[d] = 'avondeten'; });
   const available = [...meals];
 
   selectedDays.sort().forEach(day => {
@@ -1338,15 +1342,22 @@ function renderWeekResult() {
       totalFat += macros.fat;
     }
 
+    const mealGroup = weekMealGroups[i] || 'avondeten';
+
     return `
       <div class="day-card ${excluded ? 'excluded' : ''}">
         <div class="day-name">${day}</div>
         <div class="meal-name">${meal ? esc(meal.name) : (excluded ? '—' : '...')}</div>
         ${meal ? `<div class="meal-macros">${mealMacros(meal).cal} kcal/pp</div>` : ''}
-        ${meal ? `<div style="margin-top: 6px; display: flex; gap: 4px; justify-content: center;">
-          <button class="btn btn-sm btn-secondary" onclick="swapDayMeal(${i})" title="Wissel maaltijd" style="font-size: 11px; padding: 3px 8px;">🔄</button>
-          <button class="btn btn-sm btn-secondary" onclick="chooseDayMeal(${i})" title="Kies maaltijd" style="font-size: 11px; padding: 3px 8px;">📋</button>
-        </div>` : ''}
+        ${meal ? `
+          <select onchange="weekMealGroups[${i}]=this.value" style="margin-top: 6px; font-size: 11px; padding: 2px 4px; background: var(--surface); color: var(--text-muted); border: 1px solid var(--border); border-radius: 4px; width: 100%;">
+            ${MEAL_GROUPS.map(g => `<option value="${g}" ${g === mealGroup ? 'selected' : ''}>${g}</option>`).join('')}
+          </select>
+          <div style="margin-top: 4px; display: flex; gap: 4px; justify-content: center;">
+            <button class="btn btn-sm btn-secondary" onclick="swapDayMeal(${i})" title="Wissel maaltijd" style="font-size: 11px; padding: 3px 8px;">🔄</button>
+            <button class="btn btn-sm btn-secondary" onclick="chooseDayMeal(${i})" title="Kies maaltijd" style="font-size: 11px; padding: 3px 8px;">📋</button>
+          </div>
+        ` : ''}
       </div>
     `;
   }).join('');
@@ -1372,16 +1383,70 @@ async function saveWeekMenu() {
     monday.setDate(now.getDate() - ((dayOfWeek + 6) % 7));
     const weekStart = monday.toISOString().split('T')[0];
 
+    // Save weekly_menu + weekly_menu_items
     const [menu] = await supabase('weekly_menus', 'POST', { week_start: weekStart });
 
     const items = entries.map(([day, meal]) => ({
       menu_id: menu.id,
       day_of_week: parseInt(day),
-      meal_id: meal.id
+      meal_id: meal.id,
+      meal_group: weekMealGroups[parseInt(day)] || 'avondeten'
     }));
     await supabase('weekly_menu_items', 'POST', items);
 
-    toast('💾 Menu opgeslagen!');
+    // --- Write to meal_items for Locked In ---
+    // Calculate date_keys for each day
+    const mondayDate = new Date(weekStart + 'T00:00:00');
+
+    // First: delete existing mealplanner items for this week
+    const weekDates = [];
+    for (let d = 0; d < 7; d++) {
+      const date = new Date(mondayDate);
+      date.setDate(mondayDate.getDate() + d);
+      weekDates.push(date.toISOString().split('T')[0]);
+    }
+    // Delete old mealplanner items for these dates
+    await supabase('meal_items', 'DELETE', null,
+      `?source=eq.mealplanner&date_key=in.(${weekDates.join(',')})`);
+
+    // Now create new meal_items per ingredient per day
+    const mealItemRows = [];
+    for (const [day, meal] of entries) {
+      const dayIdx = parseInt(day);
+      const date = new Date(mondayDate);
+      date.setDate(mondayDate.getDate() + dayIdx);
+      const dateKey = date.toISOString().split('T')[0];
+      const mealGroup = weekMealGroups[dayIdx] || 'avondeten';
+      const servings = meal.servings || 4;
+
+      // Get ingredients for this meal
+      const mealIngs = (meal.ingredients || []);
+      for (const ing of mealIngs) {
+        const p = ing.products || products.find(x => x.id === ing.product_id);
+        if (!p) continue;
+        const portionPp = Math.round((ing.portion_g || 100) / servings);
+        const factor = portionPp / 100;
+
+        mealItemRows.push({
+          date_key: dateKey,
+          meal_group: mealGroup,
+          product_id: ing.product_id,
+          product_name: p.name,
+          portion_g: portionPp,
+          cal: Math.round((p.cal_100g || 0) * factor),
+          prot: Math.round((p.prot_100g || 0) * factor * 10) / 10,
+          carbs: Math.round((p.carbs_100g || 0) * factor * 10) / 10,
+          fat: Math.round((p.fat_100g || 0) * factor * 10) / 10,
+          source: 'mealplanner'
+        });
+      }
+    }
+
+    if (mealItemRows.length) {
+      await supabase('meal_items', 'POST', mealItemRows);
+    }
+
+    toast('💾 Menu opgeslagen + meal_items aangemaakt!');
     loadHistory();
   } catch (e) {
     toast('❌ Fout bij opslaan');
@@ -1424,10 +1489,25 @@ async function loadHistory() {
 }
 
 async function deleteMenu(id) {
-  if (!confirm('Menu verwijderen?')) return;
+  if (!confirm('Menu verwijderen? (ook bijbehorende meal_items worden verwijderd)')) return;
   try {
+    // Get the menu to find its week dates
+    const [menu] = await supabase('weekly_menus', 'GET', null, `?id=eq.${id}`);
+    if (menu) {
+      const mondayDate = new Date(menu.week_start + 'T00:00:00');
+      const weekDates = [];
+      for (let d = 0; d < 7; d++) {
+        const date = new Date(mondayDate);
+        date.setDate(mondayDate.getDate() + d);
+        weekDates.push(date.toISOString().split('T')[0]);
+      }
+      // Delete mealplanner items for this week (not manual ones)
+      await supabase('meal_items', 'DELETE', null,
+        `?source=eq.mealplanner&date_key=in.(${weekDates.join(',')})`);
+    }
+
     await supabase('weekly_menus', 'DELETE', null, `?id=eq.${id}`);
-    toast('🗑️ Menu verwijderd');
+    toast('🗑️ Menu + meal_items verwijderd');
     loadHistory();
   } catch (e) {
     toast('❌ Fout bij verwijderen');

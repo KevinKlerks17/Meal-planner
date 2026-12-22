@@ -549,6 +549,10 @@
           <input type="number" id="m-score" min="1" max="10" value="5">
         </div>
         <div class="form-group">
+          <label>Porties</label>
+          <input type="number" id="m-servings" min="1" value="4">
+        </div>
+        <div class="form-group">
           <label>Tags (komma-gescheiden)</label>
           <input type="text" id="m-tags" placeholder="pasta, italiaans">
         </div>
@@ -669,6 +673,10 @@
       <div class="form-group">
         <label>Score (1-10)</label>
         <input type="number" id="em-score" min="1" max="10">
+      </div>
+      <div class="form-group">
+        <label>Porties</label>
+        <input type="number" id="em-servings" min="1">
       </div>
       <div class="form-group">
         <label>Tags</label>
@@ -954,7 +962,14 @@ function mealMacros(meal) {
     carbs += (p.carbs_100g || 0) * factor;
     fat += (p.fat_100g || 0) * factor;
   });
-  return { cal: Math.round(cal), prot: Math.round(prot), carbs: Math.round(carbs), fat: Math.round(fat) };
+  const servings = meal.servings || 4;
+  return {
+    cal: Math.round(cal / servings),
+    prot: Math.round(prot / servings),
+    carbs: Math.round(carbs / servings),
+    fat: Math.round(fat / servings),
+    servings
+  };
 }
 
 function renderMeals(filter = '') {
@@ -975,6 +990,7 @@ function renderMeals(filter = '') {
             <strong style="font-size: 16px;">${esc(m.name)}</strong>
             ${m.description ? `<p style="font-size: 13px; color: var(--text-muted); margin-top: 4px;">${esc(m.description)}</p>` : ''}
             <div style="color: var(--orange); font-size: 14px; margin-top: 4px;" title="Score: ${m.score}/10">${stars}</div>
+            <div style="font-size: 12px; color: var(--text-muted); margin-top: 2px;">👤 ${m.servings || 4} porties</div>
             ${m.tags && m.tags.length ? `<div style="margin-top: 6px;">${m.tags.map(t => `<span style="background: var(--surface2); padding: 2px 8px; border-radius: 12px; font-size: 12px; margin-right: 4px;">${esc(t)}</span>`).join('')}</div>` : ''}
           </div>
           <div style="display: flex; gap: 6px;">
@@ -984,10 +1000,10 @@ function renderMeals(filter = '') {
         </div>
         <div style="margin-top: 10px;">
           <div class="macro-bar">
-            <span class="macro-pill cal">🔥 ${macros.cal} kcal</span>
-            <span class="macro-pill prot">💪 ${macros.prot}g</span>
-            <span class="macro-pill carbs">🌾 ${macros.carbs}g</span>
-            <span class="macro-pill fat">🫒 ${macros.fat}g</span>
+            <span class="macro-pill cal">🔥 ${macros.cal} kcal/pp</span>
+            <span class="macro-pill prot">💪 ${macros.prot}g/pp</span>
+            <span class="macro-pill carbs">🌾 ${macros.carbs}g/pp</span>
+            <span class="macro-pill fat">🫒 ${macros.fat}g/pp</span>
           </div>
         </div>
         ${(m.ingredients || []).length ? `
@@ -1086,7 +1102,8 @@ async function saveMeal() {
   const description = document.getElementById('m-desc').value.trim() || null;
 
   try {
-    const [meal] = await supabase('meals', 'POST', { name, description, score, tags });
+    const servings = parseInt(document.getElementById('m-servings').value) || 4;
+    const [meal] = await supabase('meals', 'POST', { name, description, score, tags, servings });
 
     // Insert ingredients
     const ingredientRows = currentIngredients.map(ing => ({
@@ -1120,6 +1137,7 @@ function editMeal(id) {
   document.getElementById('em-name').value = m.name;
   document.getElementById('em-desc').value = m.description || '';
   document.getElementById('em-score').value = m.score || 5;
+  document.getElementById('em-servings').value = m.servings || 4;
   document.getElementById('em-tags').value = (m.tags || []).join(', ');
 
   // Load current ingredients
@@ -1198,8 +1216,9 @@ async function updateMeal() {
   const description = document.getElementById('em-desc').value.trim() || null;
 
   try {
+    const servings = parseInt(document.getElementById('em-servings').value) || 4;
     // Update meal details
-    await supabase('meals', 'PATCH', { name, description, score, tags }, `?id=eq.${id}`);
+    await supabase('meals', 'PATCH', { name, description, score, tags, servings }, `?id=eq.${id}`);
 
     // Delete all existing ingredients and re-insert
     await supabase('meal_ingredients', 'DELETE', null, `?meal_id=eq.${id}`);
@@ -1442,9 +1461,15 @@ async function importProduct() {
     document.getElementById('p-portion').value = data.portion || 100;
     document.getElementById('p-ean').value = data.ean || '';
 
-    status.textContent = `✅ "${data.name}" ingeladen — controleer en klik Opslaan`;
-    status.style.color = 'var(--green)';
-    toast('✅ Product ingeladen!');
+    if (!data.cal_100g && !data.prot_100g && !data.carbs_100g && !data.fat_100g) {
+      status.textContent = `⚠️ "${data.name}" gevonden maar geen voedingswaarden op de pagina. Vul macro's handmatig in.`;
+      status.style.color = 'var(--orange)';
+      toast(`⚠️ ${data.name} — geen macro's beschikbaar`);
+    } else {
+      status.textContent = `✅ "${data.name}" ingeladen — controleer en klik Opslaan`;
+      status.style.color = 'var(--green)';
+      toast('✅ Product ingeladen!');
+    }
   } catch (e) {
     status.textContent = `❌ ${e.message}`;
     status.style.color = 'var(--red)';
@@ -1469,7 +1494,7 @@ async function fetchProductFromUrl(url) {
     const data = await res.json();
     if (res.ok && !data.error && data.html) {
       const result = parseProductHtml(data.html);
-      if (result && result.cal_100g) return result;
+      if (result && (result.cal_100g || result.name)) return result;
     }
   } catch {}
 
@@ -1484,7 +1509,7 @@ async function fetchProductFromUrl(url) {
       if (res.ok) {
         const html = await res.text();
         const result = parseProductHtml(html);
-        if (result && result.cal_100g) return result;
+        if (result && (result.cal_100g || result.name)) return result;
       }
     } catch { continue; }
   }
@@ -1554,7 +1579,8 @@ function scrapeNutritionFromHtml(html) {
   if (gtinMatch) result.ean = gtinMatch[1];
 
   // ---- Strategy 1: Parse ALL <td> pairs from nutrition tables ----
-  // Extract every <tr> that has <td> cells, collect label + per-100g value
+  // Jumbo format: "Energie" row has kJ, NEXT row (empty label) has kCal
+  // So we need to check the value string for kcal/kJ specifically
   const tdPairRegex = /<tr[^>]*>[\s\S]*?<\/tr>/gi;
   let trMatch;
   while ((trMatch = tdPairRegex.exec(html)) !== null) {
@@ -1568,15 +1594,24 @@ function scrapeNutritionFromHtml(html) {
 
     const label = cells[0].toLowerCase();
     const valStr = cells[1]; // per 100g column
-    const val = parseFloat(valStr.replace(',', '.').replace(/[^\d.]/g, '')) || 0;
 
-    if (!result.cal_100g && /kcal/i.test(valStr)) result.cal_100g = val;
-    else if (!result.prot_100g && /^eiwit|^protein/i.test(label)) result.prot_100g = val;
+    // ENERGY: only take kCal, skip kJ rows entirely
+    if (/kcal/i.test(valStr)) {
+      const kcalNum = parseFloat(valStr.replace(',', '.').replace(/[^\d.]/g, '')) || 0;
+      if (!result.cal_100g) result.cal_100g = kcalNum;
+      continue; // don't process this row as anything else
+    }
+    // Skip kJ rows
+    if (/kJ/i.test(valStr)) continue;
+
+    const val = parseFloat(valStr.replace(',', '.').replace(/[^\d.]/g, '')) || 0;
+    if (!result.prot_100g && /^eiwit|^protein/i.test(label)) result.prot_100g = val;
     else if (!result.carbs_100g && /^koolhydra/i.test(label)) result.carbs_100g = val;
     else if (!result.fat_100g && /^vet(?:ten)?$/i.test(label)) result.fat_100g = val;
   }
 
   // ---- Strategy 2: Fallback regex patterns ----
+  // Only match kCal, never kJ
   if (!result.cal_100g) {
     const m = html.match(/(\d+[\.,]?\d*)\s*kCal/i);
     if (m) result.cal_100g = parseFloat(m[1].replace(',', '.')) || 0;
@@ -1987,7 +2022,8 @@ async function saveImportedMeal() {
     }
 
     // Create the meal
-    const [meal] = await supabase('meals', 'POST', { name, description, score, tags });
+    const servings = parseInt(document.getElementById('import-servings').value) || 4;
+    const [meal] = await supabase('meals', 'POST', { name, description, score, tags, servings });
 
     // Create meal_ingredients
     const ingredientRows = importIngredients
